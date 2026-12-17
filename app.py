@@ -5,6 +5,7 @@ import json
 import re
 import time
 from datetime import datetime
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import streamlit as st
@@ -71,16 +72,67 @@ Hãy đọc TỪNG TRANG và trả về DUY NHẤT 1 mảng JSON (không giải 
   {{
     "trang": 1,
     "so_ky_hieu": "Số, ký hiệu văn bản (bỏ chữ Số:, giữ nguyên khoảng trắng dấu gạch; không có để rỗng)",
-    "ngay_thang_nam": "dd/mm/yyyy (chỉ có tháng/năm thì mm/yyyy; không có để rỗng)",
+    "ngay_thang_nam": "Ghi ngày/tháng/năm (nếu khuyết ngày hoặc khuyết tháng thì vẫn giữ nguyên phần có được, ví dụ: /02/2001 hoặc //2001 hoặc 05//2001; không có thì để rỗng)",
     "ten_loai_trich_yeu": "Tên loại và trích yếu nội dung văn bản (chuẩn hóa viết hoa tiếng Việt, đổi V/v thành 'về việc', không viết hoa toàn bộ)",
     "tac_gia": "Nếu là Đảng ủy phường 2 / Đảng ủy phường 02 thì CHỈ ghi đúng 2 chữ 'ĐU'. Còn lại các cơ quan/chi bộ/đơn vị khác thì viết rõ tên đầy đủ (không viết tắt)",
-    "ban_chinh_goc": "Ghi 'Bản gốc', 'Bản chính', hoặc 'Dự thảo' nếu thấy rõ, không thì để trống",
-    "ban_sao": "Ghi 'Bản sao' nếu có, không thì để trống",
     "do_mat": "Chỉ ghi khi có dấu Mật/Tối mật/Tuyệt mật, không có để trống",
-    "ghi_chu": "Ghi chú thêm nếu có, không thì để trống"
+    "is_du_thao": false
   }}
 ]
+Lưu ý quan trọng: Nếu ở góc dưới chỗ ký hiệu văn bản (hoặc trên tiêu đề) có chữ "Dự thảo" / "DỰ THẢO" thì đặt "is_du_thao": true, không có thì để false.
 """
+
+def format_date_and_flags(raw_date: str):
+    """Chuẩn hóa ngày: ngày 1-9 -> 2 số (01-09); tháng 1-3 -> 2 số (01-03); tháng 4-9 -> 1 số (4-9)."""
+    raw = str(raw_date or "").strip()
+    flags = []
+    if not raw:
+        return "", flags
+
+    # Tách theo dấu /, -, .
+    parts = [p.strip() for p in re.split(r"[/\-.]", raw)]
+    d_str, m_str, y_str = "", "", ""
+
+    if len(parts) == 3:
+        d_str, m_str, y_str = parts
+    elif len(parts) == 2:
+        # Không rõ ngày, chỉ có tháng/năm
+        m_str, y_str = parts
+    else:
+        return raw, flags
+
+    # Xử lý ngày
+    d_fmt = ""
+    if not d_str or not d_str.isdigit():
+        flags.append("Thiếu ngày")
+    else:
+        d_val = int(d_str)
+        d_fmt = f"{d_val:02d}" if 1 <= d_val <= 9 else str(d_val)
+
+    # Xử lý tháng
+    m_fmt = ""
+    if not m_str or not m_str.isdigit():
+        flags.append("Thiếu tháng")
+    else:
+        m_val = int(m_str)
+        if m_val in (1, 2, 3):
+            m_fmt = f"{m_val:02d}"
+        elif 4 <= m_val <= 9:
+            m_fmt = str(m_val)
+        else:
+            m_fmt = str(m_val)
+
+    # Ghép lại chuỗi ngày tháng năm
+    if d_fmt and m_fmt and y_str:
+        return f"{d_fmt}/{m_fmt}/{y_str}", flags
+    elif not d_fmt and m_fmt and y_str:
+        return f"{m_fmt}/{y_str}", flags
+    elif d_fmt and not m_fmt and y_str:
+        return f"{d_fmt}//{y_str}", flags
+    elif not d_fmt and not m_fmt and y_str:
+        return y_str, flags
+    else:
+        return raw, flags
 
 def parse_json_array(text: str, expected: int) -> list:
     match = re.search(r"\[.*\]", text, re.DOTALL)
@@ -94,7 +146,7 @@ def parse_json_array(text: str, expected: int) -> list:
     return [{
         "so_ky_hieu": "", "ngay_thang_nam": "",
         "ten_loai_trich_yeu": f"[Lỗi định dạng JSON]: {text.strip()[:120]}",
-        "tac_gia": "", "ban_chinh_goc": "", "ban_sao": "", "do_mat": "", "ghi_chu": ""
+        "tac_gia": "", "do_mat": "", "is_du_thao": False
     } for _ in range(expected)]
 
 def process_batch(client, batch_index, pdf_bytes, count, label):
@@ -193,6 +245,25 @@ if st.button("🚀 Bắt đầu trích xuất", type="primary"):
         done_count += 1
         progress_bar.progress(done_count / total_tasks, text=f"Đã xong: {img_f.name}")
 
+    # Chuẩn hóa trước ngày tháng và đếm trùng (tên + ngày tháng + số ký hiệu)
+    processed = []
+    dup_keys = []
+    for info in all_rows:
+        skh = str(info.get("so_ky_hieu", "")).strip()
+        ten = str(info.get("ten_loai_trich_yeu", "")).strip()
+        ngay_fmt, date_flags = format_date_and_flags(info.get("ngay_thang_nam", ""))
+        tac_gia_raw = str(info.get("tac_gia", "")).strip()
+        tac_gia_final = "ĐU" if re.search(r"đảng\s*ủy\s*phường\s*0?2\b", tac_gia_raw, re.IGNORECASE) else tac_gia_raw
+        do_mat = str(info.get("do_mat", "")).strip()
+        is_du_thao = bool(info.get("is_du_thao", False))
+
+        key = (re.sub(r"\s+", " ", ten).lower(), ngay_fmt, re.sub(r"\s+", "", skh).lower())
+        if ten or skh or ngay_fmt:
+            dup_keys.append(key)
+        processed.append((skh, ngay_fmt, ten, tac_gia_final, do_mat, date_flags, is_du_thao, key))
+
+    key_counts = Counter(dup_keys)
+
     # Ghi vào MẪU.xlsx
     wb = openpyxl.load_workbook(io.BytesIO(template_file.read()))
     ws = wb.active
@@ -206,27 +277,29 @@ if st.button("🚀 Bắt đầu trích xuất", type="primary"):
     align_center = Alignment(horizontal="center", vertical="center", wrap_text=True)
     align_left = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
-    for i, info in enumerate(all_rows):
+    for i, (skh, ngay_fmt, ten, tac_gia_final, do_mat, date_flags, is_du_thao, key) in enumerate(processed):
         row_num = start_row + i
 
-        # Chuẩn hóa riêng cột 5 (Tác giả): Đảng ủy Phường 2 -> ĐU
-        tac_gia_raw = str(info.get("tac_gia", "")).strip()
-        if re.search(r"đảng\s*ủy\s*phường\s*0?2\b", tac_gia_raw, re.IGNORECASE):
-            tac_gia_final = "ĐU"
-        else:
-            tac_gia_final = tac_gia_raw
+        # Tổng hợp Ghi chú
+        notes = []
+        if key_counts.get(key, 0) > 1 and (ten or skh or ngay_fmt):
+            notes.append("Trùng")
+        notes.extend(date_flags)
+        if is_du_thao:
+            notes.append("Dự thảo")
+        ghi_chu_final = "; ".join(notes)
 
         row_values = [
             f"{i+1:02d}",
-            info.get("so_ky_hieu", ""),
-            info.get("ngay_thang_nam", ""),
-            info.get("ten_loai_trich_yeu", ""),
+            skh,
+            ngay_fmt,
+            ten,
             tac_gia_final,
-            info.get("ban_chinh_goc", ""),
-            info.get("ban_sao", ""),
-            info.get("do_mat", ""),
-            str(i + 1),
-            info.get("ghi_chu", "")
+            "",        # Bản chính/bản gốc -> để trống
+            "",        # Bản sao -> để trống
+            do_mat,    # Chỉ giữ Độ mật
+            "",        # Trang số -> để trống
+            ghi_chu_final
         ]
         for col_idx, val in enumerate(row_values, start=1):
             cell = ws.cell(row=row_num, column=col_idx, value=val)
@@ -236,11 +309,12 @@ if st.button("🚀 Bắt đầu trích xuất", type="primary"):
             # Chỉ cột 4 (Tên loại và trích yếu) căn trái, tất cả các cột còn lại căn giữa
             cell.alignment = align_left if col_idx == 4 else align_center
 
-        # Tự tính chiều cao dòng rộng rãi để không bị cắt chữ
+        # Tự tính chiều cao dòng rộng rãi
         lines_c2 = max(1, (len(str(row_values[1])) // 12 + 1))
         lines_c4 = max(1, (len(str(row_values[3])) // 36 + 1))
         lines_c5 = max(1, (len(str(row_values[4])) // 14 + 1))
-        max_lines = max(lines_c2, lines_c4, lines_c5)
+        lines_c10 = max(1, (len(str(row_values[9])) // 14 + 1))
+        max_lines = max(lines_c2, lines_c4, lines_c5, lines_c10)
         ws.row_dimensions[row_num].height = max(28, max_lines * 20)
 
     out_buf = io.BytesIO()
