@@ -17,10 +17,9 @@ from google.genai import types
 
 # ================= CẤU HÌNH TÀI KHOẢN & MODEL =================
 MODEL_NAME = "gemini-3.5-flash-lite"
-PAGES_PER_BATCH = 10   # Gộp 10 trang PDF / 1 lần gửi (nhanh gấp 10 lần)
-MAX_WORKERS = 3        # Chạy song song 3 luồng
+PAGES_PER_BATCH = 10   # Gộp 10 trang PDF / 1 lần gửi
+MAX_WORKERS = 5        # Chạy song song 5 luồng cho nhanh
 
-# Danh sách tài khoản được phép dùng (bạn tự thêm/bớt hoặc đổi mật khẩu ở đây)
 USERS = {
     "admin": "admin123",
     "nv1": "pass111",
@@ -48,7 +47,6 @@ if not st.session_state.user:
             st.error("Sai tài khoản hoặc mật khẩu!")
     st.stop()
 
-# Thanh thông tin tài khoản & nút đăng xuất
 col1, col2 = st.columns([4, 1])
 with col1:
     st.title("📄 Tool Trích Xuất Mục Lục Văn Bản")
@@ -58,7 +56,6 @@ with col2:
         st.session_state.user = None
         st.rerun()
 
-# Hàm ghi lịch sử sử dụng
 def write_log(username: str, total_pages: int, filename: str):
     file_exists = os.path.isfile(LOG_FILE)
     with open(LOG_FILE, mode="a", newline="", encoding="utf-8-sig") as f:
@@ -76,7 +73,7 @@ Hãy đọc TỪNG TRANG và trả về DUY NHẤT 1 mảng JSON (không giải 
     "so_ky_hieu": "Số, ký hiệu văn bản (bỏ chữ Số:, giữ nguyên khoảng trắng dấu gạch; không có để rỗng)",
     "ngay_thang_nam": "dd/mm/yyyy (chỉ có tháng/năm thì mm/yyyy; không có để rỗng)",
     "ten_loai_trich_yeu": "Tên loại và trích yếu nội dung văn bản (chuẩn hóa viết hoa tiếng Việt, đổi V/v thành 'về việc', không viết hoa toàn bộ)",
-    "tac_gia": "Tên cơ quan/chi bộ/đơn vị ban hành văn bản (viết gọn)",
+    "tac_gia": "Nếu là Đảng ủy phường 2 / Đảng ủy phường 02 thì CHỈ ghi đúng 2 chữ 'ĐU'. Còn lại các cơ quan/chi bộ/đơn vị khác thì viết rõ tên đầy đủ (không viết tắt)",
     "ban_chinh_goc": "Ghi 'Bản gốc', 'Bản chính', hoặc 'Dự thảo' nếu thấy rõ, không thì để trống",
     "ban_sao": "Ghi 'Bản sao' nếu có, không thì để trống",
     "do_mat": "Chỉ ghi khi có dấu Mật/Tối mật/Tuyệt mật, không có để trống",
@@ -203,7 +200,7 @@ if st.button("🚀 Bắt đầu trích xuất", type="primary"):
     if ws.max_row >= start_row:
         ws.delete_rows(start_row, ws.max_row - start_row + 1)
 
-    font_data = Font(name="Times New Roman", size=12)
+    font_data = Font(name="Times New Roman", size=13)
     thin = Side(style="thin", color="000000")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
     align_center = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -211,12 +208,20 @@ if st.button("🚀 Bắt đầu trích xuất", type="primary"):
 
     for i, info in enumerate(all_rows):
         row_num = start_row + i
+
+        # Chuẩn hóa riêng cột 5 (Tác giả): Đảng ủy Phường 2 -> ĐU
+        tac_gia_raw = str(info.get("tac_gia", "")).strip()
+        if re.search(r"đảng\s*ủy\s*phường\s*0?2\b", tac_gia_raw, re.IGNORECASE):
+            tac_gia_final = "ĐU"
+        else:
+            tac_gia_final = tac_gia_raw
+
         row_values = [
             f"{i+1:02d}",
             info.get("so_ky_hieu", ""),
             info.get("ngay_thang_nam", ""),
             info.get("ten_loai_trich_yeu", ""),
-            info.get("tac_gia", ""),
+            tac_gia_final,
             info.get("ban_chinh_goc", ""),
             info.get("ban_sao", ""),
             info.get("do_mat", ""),
@@ -228,14 +233,20 @@ if st.button("🚀 Bắt đầu trích xuất", type="primary"):
             cell.font = font_data
             cell.border = border
             cell.number_format = "@"
-            cell.alignment = align_left if col_idx in (4, 10) else align_center
-        ws.row_dimensions[row_num].height = max(24, (len(str(row_values[3])) // 45 + 1) * 18)
+            # Chỉ cột 4 (Tên loại và trích yếu) căn trái, tất cả các cột còn lại căn giữa
+            cell.alignment = align_left if col_idx == 4 else align_center
+
+        # Tự tính chiều cao dòng rộng rãi để không bị cắt chữ
+        lines_c2 = max(1, (len(str(row_values[1])) // 12 + 1))
+        lines_c4 = max(1, (len(str(row_values[3])) // 36 + 1))
+        lines_c5 = max(1, (len(str(row_values[4])) // 14 + 1))
+        max_lines = max(lines_c2, lines_c4, lines_c5)
+        ws.row_dimensions[row_num].height = max(28, max_lines * 20)
 
     out_buf = io.BytesIO()
     wb.save(out_buf)
     out_buf.seek(0)
 
-    # Ghi nhật ký ai vừa dùng
     write_log(st.session_state.user, len(all_rows), ", ".join(file_names))
 
     elapsed = round(time.time() - t0, 1)
